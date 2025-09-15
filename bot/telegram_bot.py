@@ -23,10 +23,12 @@ from utils import is_group_chat, get_thread_id, message_text, wrap_with_indicato
 from openai_helper import OpenAIHelper, localized_text
 from usage_tracker import UsageTracker
 
+# This bot implementation and all logic is copyright © 2025 Munir Chat. All rights reserved.
 
-class ChatGPTTelegramBot:
+
+class MunirBot:
     """
-    Class representing a ChatGPT Telegram Bot.
+    Class representing the official MunirBot - AI-powered Telegram assistant by Munir (2025).
     """
 
     def __init__(self, config: dict, openai: OpenAIHelper):

@@ -6,6 +6,7 @@ import os
 import tiktoken
 
 import openai
+import google.generativeai as genai
 
 import json
 import httpx
@@ -103,9 +104,14 @@ class OpenAIHelper:
         :param config: A dictionary containing the GPT configuration
         :param plugin_manager: The plugin manager
         """
-        http_client = httpx.AsyncClient(proxy=config['proxy']) if 'proxy' in config else None
-        self.client = openai.AsyncOpenAI(api_key=config['api_key'], http_client=http_client)
         self.config = config
+        if self.config['ai_provider'] == 'openai':
+            http_client = httpx.AsyncClient(proxy=config['proxy']) if 'proxy' in config else None
+            self.client = openai.AsyncOpenAI(api_key=config['api_key'], http_client=http_client)
+        else:
+            genai.configure(api_key=config['api_key'])
+            self.client = genai.GenerativeModel(config['model'])
+        
         self.plugin_manager = plugin_manager
         self.conversations: dict[int: list] = {}  # {chat_id: history}
         self.conversations_vision: dict[int: bool] = {}  # {chat_id: is_vision}
@@ -121,6 +127,35 @@ class OpenAIHelper:
             self.reset_chat_history(chat_id)
         return len(self.conversations[chat_id]), self.__count_tokens(self.conversations[chat_id])
 
+    async def __get_gemini_chat_response_stream(self, chat_id: int, query: str):
+        if chat_id not in self.conversations or self.__max_age_reached(chat_id):
+            self.reset_chat_history(chat_id)
+
+        self.last_updated[chat_id] = datetime.datetime.now()
+        self.__add_to_history(chat_id, role="user", content=query)
+
+        # For Gemini, exclude the current message from history for start_chat
+        history = self.conversations[chat_id][:-1] if self.conversations[chat_id] else []
+        chat_session = self.client.start_chat(
+            history=history
+        )
+
+        response = await chat_session.send_message_async(query, stream=True)
+
+        answer = ""
+        async for chunk in response:
+            if chunk.text:
+                answer += chunk.text
+                yield answer, "not_finished"
+        
+        self.__add_to_history(chat_id, role="assistant", content=answer)
+        total_tokens = self.__count_tokens_gemini(self.conversations[chat_id])
+
+        if self.config['show_usage']:
+            answer += f"\n\n---\n💰 {total_tokens} {localized_text('stats_tokens', self.config['bot_language'])}"
+
+        yield answer, str(total_tokens)
+
     async def get_chat_response(self, chat_id: int, query: str) -> tuple[str, str]:
         """
         Gets a full response from the GPT model.
@@ -128,6 +163,9 @@ class OpenAIHelper:
         :param query: The query to send to the model
         :return: The answer from the model and the number of tokens used
         """
+        if self.config['ai_provider'] == 'gemini':
+            return await self.__get_gemini_chat_response(chat_id, query)
+
         plugins_used = ()
         response = await self.__common_get_chat_response(chat_id, query)
         if self.config['enable_functions'] and not self.conversations_vision[chat_id]:
@@ -142,7 +180,7 @@ class OpenAIHelper:
                 content = choice.message.content.strip()
                 if index == 0:
                     self.__add_to_history(chat_id, role="assistant", content=content)
-                answer += f'{index + 1}\u20e3\n'
+                answer += f'{index + 1}†\n'
                 answer += content
                 answer += '\n\n'
         else:
@@ -164,6 +202,31 @@ class OpenAIHelper:
 
         return answer, response.usage.total_tokens
 
+    async def __get_gemini_chat_response(self, chat_id: int, query: str) -> tuple[str, str]:
+        if chat_id not in self.conversations or self.__max_age_reached(chat_id):
+            self.reset_chat_history(chat_id)
+
+        self.last_updated[chat_id] = datetime.datetime.now()
+        self.__add_to_history(chat_id, role="user", content=query)
+
+        # For Gemini, exclude the current message from history for start_chat
+        history = self.conversations[chat_id][:-1] if self.conversations[chat_id] else []
+        chat_session = self.client.start_chat(
+            history=history
+        )
+
+        response = await chat_session.send_message_async(query)
+
+        answer = response.text
+        self.__add_to_history(chat_id, role="assistant", content=answer)
+
+        total_tokens = self.__count_tokens_gemini(self.conversations[chat_id])
+
+        if self.config['show_usage']:
+            answer += f"\n\n---\n💰 {total_tokens} {localized_text('stats_tokens', self.config['bot_language'])}"
+
+        return answer, str(total_tokens)
+
     async def get_chat_response_stream(self, chat_id: int, query: str):
         """
         Stream response from the GPT model.
@@ -171,6 +234,11 @@ class OpenAIHelper:
         :param query: The query to send to the model
         :return: The answer from the model and the number of tokens used, or 'not_finished'
         """
+        if self.config['ai_provider'] == 'gemini':
+            async for content, tokens in self.__get_gemini_chat_response_stream(chat_id, query):
+                yield content, tokens
+            return
+
         plugins_used = ()
         response = await self.__common_get_chat_response(chat_id, query, stream=True)
         if self.config['enable_functions'] and not self.conversations_vision[chat_id]:
@@ -472,6 +540,9 @@ class OpenAIHelper:
         """
         Interprets a given PNG image file using the Vision model.
         """
+        if self.config['ai_provider'] == 'gemini':
+            return await self.__interpret_image_gemini(chat_id, fileobj, prompt)
+
         image = encode_image(fileobj)
         prompt = self.config['vision_prompt'] if prompt is None else prompt
 
@@ -496,7 +567,7 @@ class OpenAIHelper:
                 content = choice.message.content.strip()
                 if index == 0:
                     self.__add_to_history(chat_id, role="assistant", content=content)
-                answer += f'{index + 1}\u20e3\n'
+                answer += f'{index + 1}• \n'
                 answer += content
                 answer += '\n\n'
         else:
@@ -519,10 +590,28 @@ class OpenAIHelper:
 
         return answer, response.usage.total_tokens
 
+    async def __interpret_image_gemini(self, chat_id, fileobj, prompt=None):
+        model = genai.GenerativeModel(self.config['vision_model'])
+        prompt = self.config['vision_prompt'] if prompt is None else prompt
+        image = Image.open(fileobj)
+        response = await model.generate_content_async([prompt, image])
+        answer = response.text
+        self.__add_to_history(chat_id, role="user", content=prompt)
+        self.__add_to_history(chat_id, role="assistant", content=answer)
+        total_tokens = self.__count_tokens_gemini(self.conversations[chat_id])
+        if self.config['show_usage']:
+            answer += f"\n\n---\n💰 {total_tokens} {localized_text('stats_tokens', self.config['bot_language'])}"
+        return answer, str(total_tokens)
+
     async def interpret_image_stream(self, chat_id, fileobj, prompt=None):
         """
         Interprets a given PNG image file using the Vision model.
         """
+        if self.config['ai_provider'] == 'gemini':
+            async for content, tokens in self.__interpret_image_gemini_stream(chat_id, fileobj, prompt):
+                yield content, tokens
+            return
+
         image = encode_image(fileobj)
         prompt = self.config['vision_prompt'] if prompt is None else prompt
 
@@ -562,13 +651,50 @@ class OpenAIHelper:
 
         yield answer, tokens_used
 
+    def __count_tokens_gemini(self, messages) -> int:
+        try:
+            # Convert messages to text for token counting
+            text_content = ""
+            for msg in messages:
+                if isinstance(msg, dict) and "parts" in msg:
+                    for part in msg["parts"]:
+                        if "text" in part:
+                            text_content += part["text"] + " "
+                elif isinstance(msg, dict) and "content" in msg:
+                    text_content += str(msg["content"]) + " "
+            return self.client.count_tokens(text_content).total_tokens
+        except Exception as e:
+            logging.warning(f"Error counting tokens: {e}")
+            # Fallback: estimate ~4 chars per token
+            return len(str(messages)) // 4
+
+    async def __interpret_image_gemini_stream(self, chat_id, fileobj, prompt=None):
+        model = genai.GenerativeModel(self.config['vision_model'])
+        prompt = self.config['vision_prompt'] if prompt is None else prompt
+        image = Image.open(fileobj)
+        response = await model.generate_content_async([prompt, image], stream=True)
+        answer = ""
+        async for chunk in response:
+            if chunk.text:
+                answer += chunk.text
+                yield answer, "not_finished"
+        self.__add_to_history(chat_id, role="user", content=prompt)
+        self.__add_to_history(chat_id, role="assistant", content=answer)
+        total_tokens = self.__count_tokens_gemini(self.conversations[chat_id])
+        if self.config['show_usage']:
+            answer += f"\n\n---\n💰 {total_tokens} {localized_text('stats_tokens', self.config['bot_language'])}"
+        yield answer, str(total_tokens)
+
     def reset_chat_history(self, chat_id, content=''):
         """
         Resets the conversation history.
         """
         if content == '':
             content = self.config['assistant_prompt']
-        self.conversations[chat_id] = [{"role": "assistant" if self.config['model'] in O_MODELS else "system", "content": content}]
+        if self.config['ai_provider'] == 'gemini':
+            self.conversations[chat_id] = []
+        else:
+            self.conversations[chat_id] = [{"role": "assistant" if self.config['model'] in O_MODELS else "system", "content": content}]
         self.conversations_vision[chat_id] = False
 
     def __max_age_reached(self, chat_id) -> bool:
@@ -597,7 +723,14 @@ class OpenAIHelper:
         :param role: The role of the message sender
         :param content: The message content
         """
-        self.conversations[chat_id].append({"role": role, "content": content})
+        if self.config['ai_provider'] == 'gemini':
+            # Convert to Gemini format
+            if role == "user":
+                self.conversations[chat_id].append({"role": "user", "parts": [{"text": content}]})
+            elif role == "assistant":
+                self.conversations[chat_id].append({"role": "model", "parts": [{"text": content}]})
+        else:
+            self.conversations[chat_id].append({"role": role, "content": content})
 
     async def __summarise(self, conversation) -> str:
         """
@@ -651,6 +784,9 @@ class OpenAIHelper:
         :param messages: the messages to send
         :return: the number of tokens required
         """
+        if self.config['ai_provider'] == 'gemini':
+            return self.__count_tokens_gemini(messages)
+
         model = self.config['model']
         try:
             encoding = tiktoken.encoding_for_model(model)
